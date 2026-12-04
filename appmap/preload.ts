@@ -16,24 +16,10 @@
 // convention used by the `deno serve` subcommand, which never calls
 // `Deno.serve()` at all) passes through unrecorded rather than guessing.
 
+// The fixed clock (APPMAP_NOW). It installs itself before the recorder loads,
+// and does nothing when APPMAP_NOW is not set. See clock.ts.
+import './clock.ts';
 import { withAppMap } from './appmap.ts';
-
-// A fixed clock for traces whose path depends on the time (for example a
-// job that runs only in one hour of the day). GOLD_TRACE_NOW is an ISO time; the
-// clock starts there and moves forward normally.
-const fixedNow = Deno.env.get('GOLD_TRACE_NOW');
-if (fixedNow && !Number.isNaN(Date.parse(fixedNow))) {
-  const RealDate = Date;
-  const offset = RealDate.parse(fixedNow) - RealDate.now();
-  class TraceDate extends RealDate {
-    constructor(...args: unknown[]) {
-      if (args.length === 0) super(RealDate.now() + offset);
-      else super(...(args as [string]));
-    }
-    static now() { return RealDate.now() + offset; }
-  }
-  globalThis.Date = TraceDate as DateConstructor;
-}
 
 type AnyHandler = (...args: unknown[]) => Response | Promise<Response>;
 
