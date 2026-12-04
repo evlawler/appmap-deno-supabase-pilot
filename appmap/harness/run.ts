@@ -35,6 +35,10 @@ export interface FixtureRule {
   status?: number;
   headers?: Record<string, string>;
   body?: string;
+  /** How long this host takes to answer. Jumps the fixed clock when `now` is set, else a real wait. */
+  delay_ms?: number;
+  /** Wait for real even when `now` is set. */
+  real_delay?: boolean;
 }
 
 export interface Entry {
@@ -57,6 +61,14 @@ export interface Entry {
   clock?: 'advance' | 'frozen';
   /** Replace query values by "?" in the recording and the calls log. */
   redact_urls?: boolean;
+  /**
+   * A simulated time limit, in milliseconds as the function sees them. A
+   * function still working at the limit is stopped there and the entry fails,
+   * unless `expect.within_time_limit` is false.
+   */
+  time_limit_ms?: number;
+  /** How long the recorder waits for background work before closing. Default 15 s. */
+  background_settle_ms?: number;
   /** What must be true of the run. */
   expect?: Expect;
 }
@@ -153,6 +165,35 @@ async function waitForRecording(dir: string, timeoutMs: number): Promise<string>
   }
 }
 
+/**
+ * What the recording's metadata says about background work and the time
+ * limit: lines for the baseline, and problems for the entry.
+ */
+// deno-lint-ignore no-explicit-any
+export function runFacts(metadata: any, expect: Expect): { lines: string[]; problems: string[] } {
+  const lines: string[] = [];
+  const problems: string[] = [];
+  const bg = metadata.background;
+  if (bg) {
+    const threw = bg.exceptions?.length ? ` (${bg.exceptions.join(', ')})` : '';
+    lines.push(`# background: tasks=${bg.tasks} failed=${bg.failed}${threw}${bg.timed_out ? ' not settled' : ''}`);
+    if (bg.failed > 0 && !expect.background_may_fail) {
+      problems.push(`background work failed after the reply: ${bg.failed} of ${bg.tasks} task(s)${threw}`);
+    }
+    if (bg.timed_out) problems.push('background work had not settled when the recorder stopped waiting');
+  }
+  const limit = metadata.time_limit;
+  if (limit) {
+    const wantWithin = expect.within_time_limit !== false;
+    lines.push(`# time limit: ${limit.limit_ms} ms, ${limit.exceeded ? `still working at the limit (reply ${limit.reply_sent ? 'sent' : 'not sent'})` : 'finished in time'}`);
+    if (limit.exceeded && wantWithin) {
+      problems.push(`the function was still working at the ${limit.limit_ms} ms time limit and was stopped (reply ${limit.reply_sent ? 'sent' : 'not sent'})`);
+    }
+    if (!limit.exceeded && !wantWithin) problems.push(`the function was expected to run past the ${limit.limit_ms} ms time limit, and finished in time`);
+  }
+  return { lines, problems };
+}
+
 /** The environment and the preloads an entry asks for. Kept apart so each option is one line. */
 function environmentOf(entry: Entry, tmp: string, backendOrigin: string): Record<string, string> {
   const env: Record<string, string> = {
@@ -167,6 +208,8 @@ function environmentOf(entry: Entry, tmp: string, backendOrigin: string): Record
   if (entry.shapes) env.APPMAP_CALLS_SHAPES = '1';
   if (entry.now) env.APPMAP_NOW = entry.now;
   if (entry.clock) env.APPMAP_CLOCK = entry.clock;
+  if (entry.time_limit_ms) env.APPMAP_WALL_LIMIT_MS = String(entry.time_limit_ms);
+  if (entry.background_settle_ms) env.APPMAP_BACKGROUND_SETTLE_MS = String(entry.background_settle_ms);
   if (entry.redact_urls) env.APPMAP_REDACT_URLS = '1';
   if (entry.model_block_labels?.length) env.APPMAP_MODEL_BLOCK_LABELS = entry.model_block_labels.join(',');
   return env;
@@ -226,8 +269,10 @@ export async function runEntry(entry: Entry, options: RunOptions = {}): Promise<
     try { child.kill('SIGTERM'); } catch { /* already gone */ }
     await child.status;
     const expect = entry.expect ?? {};
-    const problems = [...checkReply(status, text, expect), ...checkWrites(expect, seen)];
-    const baseline = callsText(calls, { backendOrigin, outcome: true }) + replyLine(status, text, expect) + '\n';
+    const facts = runFacts(recording.metadata ?? {}, expect);
+    const problems = [...checkReply(status, text, expect), ...checkWrites(expect, seen), ...facts.problems];
+    const baseline = callsText(calls, { backendOrigin, outcome: true })
+      + [replyLine(status, text, expect), ...facts.lines].join('\n') + '\n';
     return { status, text, recording, calls, seen, backendOrigin, output: await outputOf, problems, baseline };
   } finally {
     try { child.kill('SIGKILL'); } catch { /* already gone */ }

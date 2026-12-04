@@ -33,6 +33,7 @@ import {
   setUrlRedactor,
   supabaseRedactor,
 } from './recorder/index.ts';
+import { installedClock } from './clock.ts';
 
 // Re-export so this file can serve as the transform's `runtimeModule`.
 export { autoInstrument };
@@ -42,6 +43,7 @@ declare const Deno: {
   mkdir(path: string, options?: { recursive?: boolean }): Promise<void>;
   writeTextFile(path: string, text: string): Promise<void>;
   rename(from: string, to: string): Promise<void>;
+  exit(code?: number): never;
 };
 
 // Supabase Edge Runtime (and Deno Deploy) expose a global EdgeRuntime
@@ -67,6 +69,11 @@ export interface WithAppMapOptions {
   app?: string;
   /** Output directory; default APPMAP_DIR or tmp/appmap/requests. */
   dir?: string;
+  /**
+   * A simulated time limit in milliseconds; default APPMAP_WALL_LIMIT_MS, or
+   * none. See "The simulated time limit" below.
+   */
+  wallLimitMs?: number;
 }
 
 // Promises the current recording is waiting on before it closes — the
@@ -76,7 +83,23 @@ export interface WithAppMapOptions {
 // recording is collecting at a time. `undefined` outside a recording, so
 // the patch never touches waitUntil calls we aren't recording.
 let pendingWaitUntil: Promise<unknown>[] | undefined;
+// Class names of what the current recording's background tasks threw.
+let backgroundFailures: string[] | undefined;
 let waitUntilPatched = false;
+
+// Hold a background promise for the recorder. A rejection is swallowed in
+// this copy only, so it cannot take the process down mid-recording, and it
+// is counted: a task that crashes after the reply is a fact the recording
+// must carry (the caller already has its 202 and will never hear of it).
+function held(promise: Promise<unknown>): Promise<void> {
+  const failures = backgroundFailures;
+  return Promise.resolve(promise).then(
+    () => {},
+    (err) => {
+      failures?.push(err instanceof Error ? err.constructor.name : typeof err);
+    },
+  );
+}
 
 // Make `EdgeRuntime.waitUntil` register background work with the recorder.
 //
@@ -120,8 +143,8 @@ function patchWaitUntil(): void {
     g.EdgeRuntime = {
       ...(er ?? {}),
       waitUntil: (promise: Promise<unknown>): void => {
-        const held = Promise.resolve(promise).catch(() => {});
-        if (pendingWaitUntil) pendingWaitUntil.push(held);
+        if (pendingWaitUntil) pendingWaitUntil.push(held(promise));
+        else Promise.resolve(promise).catch(() => {});
       },
     };
     waitUntilPatched = true;
@@ -132,7 +155,7 @@ function patchWaitUntil(): void {
   er.waitUntil = (promise: Promise<unknown>): void => {
     // Swallow rejections in our copy only (so allSettled can't be
     // skewed); the original still sees the unaltered promise.
-    if (pendingWaitUntil) pendingWaitUntil.push(Promise.resolve(promise).catch(() => {}));
+    if (pendingWaitUntil) pendingWaitUntil.push(held(promise));
     original(promise);
   };
   waitUntilPatched = true;
@@ -141,6 +164,7 @@ function patchWaitUntil(): void {
 export function withAppMap(handler: Handler, options: WithAppMapOptions = {}): Handler {
   const dir = options.dir ?? Deno.env.get('APPMAP_DIR') ?? 'tmp/appmap/requests';
   const collector = Deno.env.get('APPMAP_COLLECTOR');
+  const limitMs = options.wallLimitMs ?? (Number(Deno.env.get('APPMAP_WALL_LIMIT_MS')) || 0);
   let seq = 0;
 
   return async (req: Request): Promise<Response> => {
@@ -176,18 +200,64 @@ export function withAppMap(handler: Handler, options: WithAppMapOptions = {}): H
     // Collect waitUntil promises the handler registers during its (sync
     // path to the) response.
     const deferred: Promise<unknown>[] = [];
+    const failures: string[] = [];
     pendingWaitUntil = deferred;
+    backgroundFailures = failures;
+
+    // THE SIMULATED TIME LIMIT. A platform stops a function at its wall-clock
+    // limit, and a function stopped there records nothing. With a limit set,
+    // the recorder plays the platform: if the function is still working when
+    // the limit passes (reply not sent, or background work not settled), the
+    // recording is closed as it stands, marked `time_limit.exceeded`, and
+    // the process exits, so nothing the function would have done later
+    // happens. An entry can then say "this finishes or hands off before N".
+    //
+    // Time is the time the function sees. With the fixed clock installed, a
+    // fixture's `delay_ms` jumps that clock, so a 60 second vendor costs no
+    // real time and still counts. Without it, real time is used.
+    let finished = false;
+    let replied = false;
+    let limitTimer: number | undefined;
+    const startedAt = Date.now();
 
     const finalize = (): void => {
+      if (finished) return;
+      finished = true;
+      if (limitTimer !== undefined) clearTimeout(limitTimer);
       pendingWaitUntil = undefined;
+      backgroundFailures = undefined;
+      if (limitMs) recording.metadata.time_limit = { limit_ms: limitMs, exceeded: false, reply_sent: replied };
       stopRecording();
       void ship(recording, dir, collector, ++seq);
     };
+
+    // Returns a promise that never resolves once the limit has passed, so
+    // whatever was waiting on the clock does not carry on while we exit.
+    const checkLimit = (): void | Promise<void> => {
+      if (finished || !limitMs) return;
+      const seen = Date.now() - startedAt;
+      if (seen < limitMs) {
+        if (limitTimer !== undefined) clearTimeout(limitTimer);
+        limitTimer = setTimeout(checkLimit, limitMs - seen + 1) as unknown as number;
+        return;
+      }
+      finished = true;
+      pendingWaitUntil = undefined;
+      backgroundFailures = undefined;
+      recording.metadata.time_limit = { limit_ms: limitMs, exceeded: true, reply_sent: replied };
+      stopRecording();
+      return ship(recording, dir, collector, ++seq).then(() => Deno.exit(0));
+    };
+    if (limitMs) {
+      installedClock()?.onAdvance(checkLimit);
+      checkLimit();
+    }
 
     let status = 500;
     try {
       const response = await handler(req);
       status = response.status;
+      replied = true;
       // The caller's wait is over HERE, so this is the time the response
       // event must report. The event itself is written later — see below.
       const responseElapsed = (performance.now() - token.startMs) / 1000;
@@ -213,7 +283,14 @@ export function withAppMap(handler: Handler, options: WithAppMapOptions = {}): H
         // Do NOT block the response on the background work — that is why
         // the handler used waitUntil. Keep the recording open and finalize
         // once the background settles, or once it has had long enough.
-        void settled(deferred).then(() => {
+        void settled(deferred).then((timedOut) => {
+          if (finished) return; // stopped at the time limit
+          recording.metadata.background = {
+            tasks: deferred.length,
+            failed: failures.length,
+            timed_out: timedOut,
+            exceptions: [...new Set(failures)].sort(),
+          };
           closeServerCall();
           finalize();
         });
@@ -244,16 +321,19 @@ export function withAppMap(handler: Handler, options: WithAppMapOptions = {}): H
  *
  * Raise this only together with the harness's wait.
  */
-const BACKGROUND_SETTLE_MS = 15_000;
+const BACKGROUND_SETTLE_MS = Number(Deno.env.get('APPMAP_BACKGROUND_SETTLE_MS')) || 15_000;
 
-/** Promise.allSettled with a ceiling. Resolves either way; never rejects. */
-function settled(promises: Promise<unknown>[]): Promise<void> {
+/**
+ * Promise.allSettled with a ceiling. Resolves either way; never rejects.
+ * Resolves true when the ceiling was reached with work still outstanding.
+ */
+function settled(promises: Promise<unknown>[]): Promise<boolean> {
   let timer: number | undefined;
-  const ceiling = new Promise<void>((resolve) => {
-    timer = setTimeout(resolve, BACKGROUND_SETTLE_MS) as unknown as number;
+  const ceiling = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => resolve(true), BACKGROUND_SETTLE_MS) as unknown as number;
   });
   return Promise.race([
-    Promise.allSettled(promises).then(() => {}),
+    Promise.allSettled(promises).then(() => false),
     ceiling,
   ]).finally(() => {
     if (timer !== undefined) clearTimeout(timer);

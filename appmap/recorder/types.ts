@@ -29,6 +29,16 @@ export interface Metadata {
   // docs/design/11). The map is balanced and safe to sanitize, but
   // incomplete: some returns are synthetic.
   truncated?: boolean;
+  // Set when the handler handed work to EdgeRuntime.waitUntil: how many
+  // tasks, how many of them rejected, whether the recorder stopped waiting
+  // for them, and the class names of what they threw. Class names only:
+  // an error message can carry data.
+  background?: { tasks: number; failed: number; timed_out: boolean; exceptions: string[] };
+  // Set when a simulated time limit was in force (APPMAP_WALL_LIMIT_MS).
+  // `exceeded` means the function was still working at the limit and was
+  // stopped there, as the platform would stop it. `reply_sent` says whether
+  // the caller had its reply by then.
+  time_limit?: { limit_ms: number; exceeded: boolean; reply_sent: boolean };
 }
 
 export type ClassMapEntry = PackageEntry | ClassEntry | FunctionEntry;
