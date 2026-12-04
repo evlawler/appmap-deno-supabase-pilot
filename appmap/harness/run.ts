@@ -48,6 +48,8 @@ export interface Entry {
   shapes?: boolean;
   /** The strict list of model input block labels to report. */
   model_block_labels?: string[];
+  /** Replace query values by "?" in the recording and the calls log. */
+  redact_urls?: boolean;
 }
 
 export interface SeenRequest {
@@ -154,6 +156,7 @@ function environmentOf(entry: Entry, tmp: string, backendOrigin: string): Record
     APPMAP_FIXTURES: `${tmp}/fixtures.json`,
   };
   if (entry.shapes) env.APPMAP_CALLS_SHAPES = '1';
+  if (entry.redact_urls) env.APPMAP_REDACT_URLS = '1';
   if (entry.model_block_labels?.length) env.APPMAP_MODEL_BLOCK_LABELS = entry.model_block_labels.join(',');
   return env;
 }

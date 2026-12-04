@@ -1,6 +1,7 @@
 // Rows returned and model input shape: counts in the baseline, values nowhere.
 import { assert, assertEquals } from './assert.ts';
 import { modelInputShape, rowsIn } from '../appmap/shapes.ts';
+import { redactUrl } from '../appmap/recorder/redact.ts';
 import { callsText } from '../appmap/harness/calls-text.ts';
 import { type Entry, runEntry } from '../appmap/harness/run.ts';
 
@@ -110,4 +111,26 @@ Deno.test('no secret-looking value reaches the calls log, the calls text or the 
   }
   // A filter value rides in the URL. The calls text must drop it.
   assert(!callsText(result.calls, { backendOrigin: result.backendOrigin }).includes(SECRET_SUBJECT));
+});
+
+Deno.test('with URL redaction on, a filter value is in no output at all, and the calls text is the same', async () => {
+  const plain = await runEntry(writerEntry([{ id: 1, text: SECRET_NOTE }]));
+  const result = await runEntry({ ...writerEntry([{ id: 1, text: SECRET_NOTE }]), redact_urls: true });
+  const everything = [JSON.stringify(result.calls), JSON.stringify(result.recording), result.output].join('\n');
+  for (const secret of [SECRET_NOTE, SECRET_KEY, SECRET_DRAFT, SECRET_SUBJECT]) {
+    assert(!everything.includes(secret), `a value leaked: ${secret.slice(0, 12)}...`);
+  }
+  // The request itself was sent unchanged: the stub saw the real filter.
+  assert(result.seen.some((r) => r.query.includes(SECRET_SUBJECT)));
+  assertEquals(
+    callsText(result.calls, { backendOrigin: result.backendOrigin }),
+    callsText(plain.calls, { backendOrigin: plain.backendOrigin }),
+  );
+});
+
+Deno.test('redactUrl keeps the shape of a PostgREST query and drops its values', () => {
+  const url = 'http://b.example/rest/v1/t?select=id,name&email=eq.a@b.example&deleted_at=is.null&id=in.(1,2)&or=(a.eq.5,b.is.null)&order=id.desc';
+  const out = decodeURIComponent(redactUrl(url, { postgrest: true }));
+  assertEquals(out, 'http://b.example/rest/v1/t?select=id,name&email=eq.?&deleted_at=is.null&id=in.(?)&or=(a.eq.?,b.is.null)&order=id.desc');
+  assertEquals(redactUrl('https://v.example/x?key=abc&q=hello'), 'https://v.example/x?key=?&q=?');
 });

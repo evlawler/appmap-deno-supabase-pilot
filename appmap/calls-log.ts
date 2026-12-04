@@ -40,6 +40,7 @@
 // those labels are reported, and a listed label that is missing is reported
 // as absent. See shapes.ts.
 import { modelInputShape, rowsIn, type ModelInputShape } from './shapes.ts';
+import { supabaseRedactor } from './recorder/redact.ts';
 
 interface ModelCallShape {
   model: string | null;
@@ -118,6 +119,8 @@ async function modelCallShape(parsed: unknown): Promise<ModelCallShape | null> {
 }
 
 const logPath = Deno.env.get('APPMAP_CALLS_LOG');
+// APPMAP_REDACT_URLS=1: query values are replaced by "?" before the URL is written here.
+const redact = Deno.env.get('APPMAP_REDACT_URLS') === '1' ? supabaseRedactor(Deno.env.get('SUPABASE_URL')) : null;
 const shapesOn = Deno.env.get('APPMAP_CALLS_SHAPES') === '1';
 const blockLabels = (Deno.env.get('APPMAP_MODEL_BLOCK_LABELS') ?? '').split(',').map((l) => l.trim()).filter(Boolean);
 
@@ -180,7 +183,7 @@ if (logPath) {
     const record: CallRecord = {
       seq: ++seq,
       method: request.method,
-      url: request.url,
+      url: redact ? redact(request.url) : request.url,
       headers: pick(request.headers),
       bodyKeys: null,
       bodyRows: null,

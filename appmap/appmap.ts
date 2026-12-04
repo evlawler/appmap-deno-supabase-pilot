@@ -30,6 +30,8 @@ import {
   stopRecording,
   activeRecording,
   autoInstrument,
+  setUrlRedactor,
+  supabaseRedactor,
 } from './recorder/index.ts';
 
 // Re-export so this file can serve as the transform's `runtimeModule`.
@@ -49,6 +51,13 @@ declare const Deno: {
 declare const EdgeRuntime:
   | { waitUntil?: (promise: Promise<unknown>) => void }
   | undefined;
+
+// APPMAP_REDACT_URLS=1: query values are replaced by "?" before a URL is
+// written to the recording. Off by default, so existing recordings keep
+// their text.
+if (Deno.env.get('APPMAP_REDACT_URLS') === '1') {
+  setUrlRedactor(supabaseRedactor(Deno.env.get('SUPABASE_URL')));
+}
 
 const TRACEPARENT = /^00-([0-9a-f]{32})-([0-9a-f]{16})-[0-9a-f]{2}$/;
 
