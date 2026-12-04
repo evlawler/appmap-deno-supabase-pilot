@@ -1,6 +1,6 @@
-import type { Metadata } from './types';
-import { Recording } from './recording';
-import { startRecording, stopRecording, activeRecording } from './session';
+import type { Metadata } from './types.ts';
+import { Recording } from './recording.ts';
+import { startRecording, stopRecording, activeRecording } from './session.ts';
 
 // Interaction-window recording (docs/design/01 §design, spiked for
 // docs/design/04): one AppMap per user interaction. The window opens at
@@ -51,7 +51,7 @@ export function installInteractionRecorder(options: InteractionRecorderOptions =
       app,
       client: {
         name: '@funwithappmap/react-recorder',
-        url: 'https://github.com/evlawler/funwithappmapreact',
+        url: 'https://github.com/getappmap/appmap-react',
       },
       recorder: { name: 'funwithappmap-react', type: 'requests' },
     };

@@ -1,5 +1,5 @@
-import type { FunctionInfo } from './types';
-import { activeRecording } from './session';
+import type { FunctionInfo } from './types.ts';
+import { activeRecording } from './session.ts';
 
 // Hand-written instrumentation wrappers. Each is exactly the prologue /
 // epilogue the build-time transform (docs/design/03) will inject:
@@ -71,17 +71,15 @@ export function instrumentHandler<F extends AnyFn>(fn: F, info: Omit<FunctionInf
 }
 
 /** Runtime entry point for the build-time transform (docs/design/03).
- * Labels are derived from naming conventions: PascalCase → component,
- * use[A-Z]… → hook. */
-export function autoInstrument<F extends AnyFn>(
-  fn: F,
-  info: Omit<FunctionInfo, 'labels'>,
-  argNames?: string[],
-): F {
-  const labels = /^use[A-Z]/.test(info.methodId)
-    ? ['hook']
+ * Labels come from two sources, merged, not one replacing the other:
+ * naming conventions (PascalCase → component, use[A-Z]… → hook) and
+ * any `@label` comment tags the transform found (docs/design/08). */
+export function autoInstrument<F extends AnyFn>(fn: F, info: FunctionInfo, argNames?: string[]): F {
+  const conventionLabel = /^use[A-Z]/.test(info.methodId)
+    ? 'hook'
     : /^[A-Z]/.test(info.methodId)
-      ? ['component']
+      ? 'component'
       : undefined;
-  return instrument(fn, { ...info, labels }, argNames);
+  const labels = [...(info.labels ?? []), ...(conventionLabel ? [conventionLabel] : [])];
+  return instrument(fn, { ...info, labels: labels.length ? labels : undefined }, argNames);
 }

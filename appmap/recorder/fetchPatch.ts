@@ -1,5 +1,5 @@
-import { activeRecording } from './session';
-import { randomHex } from './recording';
+import { activeRecording } from './session.ts';
+import { randomHex } from './recording.ts';
 
 // Wraps globalThis.fetch while a recording is active, emitting
 // http_client_request / http_client_response events. Composes with MSW:
@@ -13,6 +13,14 @@ import { randomHex } from './recording';
 // while a recording is active, so production traffic is untouched.
 
 let originalFetch: typeof globalThis.fetch | undefined;
+
+// Optional: rewrite a URL before it is written to the recording. The Deno
+// driver sets this when APPMAP_REDACT_URLS=1, so query values never reach
+// the recording. The request itself is sent unchanged.
+let urlRedactor: ((url: string) => string) | undefined;
+export function setUrlRedactor(redactor: ((url: string) => string) | undefined): void {
+  urlRedactor = redactor;
+}
 
 /** Headers worth capturing on events; everything else is noise at this stage. */
 const CAPTURED_REQUEST_HEADERS = ['content-type', 'accept', 'traceparent'];
@@ -34,7 +42,7 @@ export function patchFetch(): void {
     request.headers.set('traceparent', `00-${recording.traceId}-${randomHex(8)}-01`);
     const token = recording.httpClientRequest(
       request.method,
-      request.url,
+      urlRedactor ? urlRedactor(request.url) : request.url,
       pickHeaders(request.headers, CAPTURED_REQUEST_HEADERS),
     );
     try {

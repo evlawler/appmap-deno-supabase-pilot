@@ -1,17 +1,18 @@
-export type * from './types';
-export { Recording, formatValue, VALUE_SIZE_CAP, type CallToken } from './recording';
-export { startRecording, stopRecording, activeRecording } from './session';
+export type * from './types.ts';
+export { Recording, formatValue, VALUE_SIZE_CAP, type CallToken } from './recording.ts';
+export { startRecording, stopRecording, activeRecording } from './session.ts';
+export { setUrlRedactor } from './fetchPatch.ts';
+export { redactUrl, supabaseRedactor } from './redact.ts';
 export {
   instrument,
   instrumentComponent,
   instrumentHook,
   instrumentHandler,
   autoInstrument,
-} from './instrument';
+} from './instrument.ts';
 export {
   installInteractionRecorder,
   COLLECTOR_PATH,
   type InteractionRecorderOptions,
-} from './interactionRecording';
-// Test recording (node:fs) deliberately lives behind the './vitest'
+} from './interactionRecording.ts';
 // entry point: this module must stay loadable in a browser bundle.
