@@ -1,3 +1,6 @@
+> This page describes the first pilot. The current files and options are in the
+> README at the top of the repository.
+
 # Deno AppMap recording (pilot)
 
 Closes the gap flagged in `docs/NOTES_FOR_APPMAP_TEAM.md`: appmap-node covers
