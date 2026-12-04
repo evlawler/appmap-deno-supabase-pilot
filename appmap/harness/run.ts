@@ -13,7 +13,10 @@
 // Nothing here prints a body. Bodies the stub receives stay in memory for the
 // checks and are handed back to the caller, never logged.
 
-import { type CallRecord, parseCallsLog } from './calls-text.ts';
+import { type CallRecord, callsText, parseCallsLog } from './calls-text.ts';
+import { checkReply, checkWrites, type Expect, replyLine, type SeenRequest } from './expect.ts';
+
+export type { Expect, SeenRequest };
 
 export interface StubRule {
   method?: string;
@@ -54,13 +57,8 @@ export interface Entry {
   clock?: 'advance' | 'frozen';
   /** Replace query values by "?" in the recording and the calls log. */
   redact_urls?: boolean;
-}
-
-export interface SeenRequest {
-  method: string;
-  path: string;
-  query: string;
-  body: unknown;
+  /** What must be true of the run. */
+  expect?: Expect;
 }
 
 export interface RunResult {
@@ -74,6 +72,13 @@ export interface RunResult {
   backendOrigin: string;
   /** The function's own output, for debugging a failing entry. */
   output: string;
+  /** What the entry expected and did not get. Empty when all is well. */
+  problems: string[];
+  /**
+   * The text to commit as this entry's baseline: one line per call, then the
+   * reply line and the outcome lines. Counts, keys and fixed codes only.
+   */
+  baseline: string;
 }
 
 export interface RunOptions {
@@ -220,7 +225,10 @@ export async function runEntry(entry: Entry, options: RunOptions = {}): Promise<
     try { calls = parseCallsLog(await Deno.readTextFile(`${tmp}/calls.jsonl`)); } catch { /* no outbound call was made */ }
     try { child.kill('SIGTERM'); } catch { /* already gone */ }
     await child.status;
-    return { status, text, recording, calls, seen, backendOrigin, output: await outputOf };
+    const expect = entry.expect ?? {};
+    const problems = [...checkReply(status, text, expect), ...checkWrites(expect, seen)];
+    const baseline = callsText(calls, { backendOrigin, outcome: true }) + replyLine(status, text, expect) + '\n';
+    return { status, text, recording, calls, seen, backendOrigin, output: await outputOf, problems, baseline };
   } finally {
     try { child.kill('SIGKILL'); } catch { /* already gone */ }
     await child.status;
