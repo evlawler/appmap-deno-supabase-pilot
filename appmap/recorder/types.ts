@@ -23,6 +23,12 @@ export interface Metadata {
   // Backend request maps only: the span-id of the frontend fetch that
   // caused this request (copied from the incoming traceparent).
   parent_span_id?: string;
+  // Set by toAppMap() when it had to synthesize returns for calls still
+  // open at serialization time (a hard teardown mid-flight — e.g. a
+  // Supabase edge function killed during EdgeRuntime.waitUntil work,
+  // docs/design/11). The map is balanced and safe to sanitize, but
+  // incomplete: some returns are synthetic.
+  truncated?: boolean;
 }
 
 export type ClassMapEntry = PackageEntry | ClassEntry | FunctionEntry;

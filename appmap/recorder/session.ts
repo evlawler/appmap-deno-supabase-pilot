@@ -1,5 +1,5 @@
-import { Recording } from './recording';
-import { patchFetch, unpatchFetch } from './fetchPatch';
+import { Recording } from './recording.ts';
+import { patchFetch, unpatchFetch } from './fetchPatch.ts';
 
 // Session resolution — the doc 01 decision. One ambient session at a time:
 // a module-level global, not AsyncLocalStorage / Zone.js. Test recording

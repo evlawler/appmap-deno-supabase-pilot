@@ -7,7 +7,7 @@ import type {
   Metadata,
   PackageEntry,
   ParameterValue,
-} from './types';
+} from './types.ts';
 
 /** Maximum captured length of any single value string, like
  * APPMAP_EVENT_VALUESIZE in the .NET agent. */
@@ -46,16 +46,29 @@ export interface CallToken {
 export class Recording {
   readonly events: Event[] = [];
   readonly metadata: Metadata;
-  /** One trace id per recording — the frontend half of the
-   * traceparent join (docs/design/02). */
-  readonly traceId: string;
 
   private nextId = 1;
   private functions = new Map<string, FunctionInfo>();
+  // Calls opened but not yet returned, callId -> threadId. Our copy hands
+  // the caller a CallToken and trusts it to close the call, so a fetch in
+  // flight when the process dies leaves a `call` with no `return`. This
+  // registry is what lets toAppMap balance the list (docs/design/11).
+  private openCalls = new Map<number, number>();
 
   constructor(metadata: Metadata) {
-    this.traceId = randomHex(16);
-    this.metadata = { ...metadata, trace_id: this.traceId };
+    this.metadata = { ...metadata, trace_id: randomHex(16) };
+  }
+
+  /** One trace id per recording — the frontend half of the
+   * traceparent join (docs/design/02). Reads live from
+   * `metadata.trace_id` rather than a value frozen at construction:
+   * the Deno driver overwrites `metadata.trace_id` after construction
+   * to copy in the caller's inbound trace id, and every outbound
+   * stamp fetchPatch.ts makes for the rest of this recording must
+   * carry that value too, or a downstream call can never join back to
+   * the original frontend interaction. */
+  get traceId(): string {
+    return this.metadata.trace_id!;
   }
 
   enter(fn: FunctionInfo, args?: { name?: string; value: unknown }[]): CallToken {
@@ -78,10 +91,12 @@ export class Recording {
       static: true,
       ...(parameters && parameters.length ? { parameters } : {}),
     });
+    this.openCalls.set(id, 1);
     return { callId: id, startMs: performance.now() };
   }
 
   exit(token: CallToken, outcome: { returnValue?: unknown; exception?: unknown }): void {
+    this.openCalls.delete(token.callId);
     const elapsed = (performance.now() - token.startMs) / 1000;
     if (outcome.exception !== undefined) {
       const e = outcome.exception;
@@ -124,10 +139,12 @@ export class Recording {
         ...(headers && Object.keys(headers).length ? { headers } : {}),
       },
     });
+    this.openCalls.set(id, 1);
     return { callId: id, startMs: performance.now() };
   }
 
   httpClientResponse(token: CallToken, statusCode: number, headers?: Record<string, string>): void {
+    this.openCalls.delete(token.callId);
     this.events.push({
       id: this.nextId++,
       event: 'return',
@@ -161,30 +178,149 @@ export class Recording {
         ...(headers && Object.keys(headers).length ? { headers } : {}),
       },
     });
+    this.openCalls.set(id, 1);
     return { callId: id, startMs: performance.now() };
   }
 
-  httpServerResponse(token: CallToken, statusCode: number): void {
+  /**
+   * Closes the server call. `elapsedSeconds` exists for one case: a handler
+   * that answers immediately and then keeps working in the background
+   * (EdgeRuntime.waitUntil). There the return event must be written LAST, so
+   * the background calls nest inside the request that caused them — but the
+   * time it reports has to be the real time the caller waited, not how long
+   * the background work took. The driver measures the response, hands the
+   * number here, and writes the event once the background settles.
+   */
+  httpServerResponse(token: CallToken, statusCode: number, elapsedSeconds?: number): void {
+    this.openCalls.delete(token.callId);
     this.events.push({
       id: this.nextId++,
       event: 'return',
       thread_id: 1,
       parent_id: token.callId,
-      elapsed: (performance.now() - token.startMs) / 1000,
+      elapsed: elapsedSeconds ?? (performance.now() - token.startMs) / 1000,
       http_server_response: { status_code: statusCode },
     });
   }
 
+  /** Number of calls opened but not yet returned. Non-zero at
+   * serialization time means the recording is being closed with work
+   * still in flight (a hard teardown). */
+  openCallCount(): number {
+    return this.openCalls.size;
+  }
+
   /** Serialize to AppMap v1.2. The classMap contains exactly the functions
-   * that produced events, grouped package-per-directory like appmap-agent-js. */
+   * that produced events, grouped package-per-directory like appmap-agent-js.
+   *
+   * Self-healing (docs/design/11): any call still open at this point
+   * gets a synthesized `return` appended, so the event list is always
+   * balanced. An unbalanced list — a `call` with no matching `return`,
+   * which happens when a process is torn down mid-flight (a Supabase
+   * edge function killed during EdgeRuntime.waitUntil background work) —
+   * makes downstream tools that reconstruct the call stack throw
+   * ("failed trying to compute event stack, call.id: N"). A balanced,
+   * if incomplete, map is sanitizable; an unbalanced one is not
+   * committable at all. Synthetic returns carry no elapsed/return_value
+   * and are flagged collectively by metadata.truncated. */
   toAppMap(overrides?: Partial<Metadata>): AppMap {
+    const events: Event[] = [...this.events];
+    const open = [...this.openCalls];
+    if (open.length > 0) {
+      // Innermost-first so nested synthetic returns nest correctly.
+      let syntheticId = this.nextId;
+      for (const [callId, threadId] of open.reverse()) {
+        events.push({
+          id: syntheticId++,
+          event: 'return',
+          thread_id: threadId,
+          parent_id: callId,
+        });
+      }
+    }
     return {
       version: '1.2',
-      metadata: { ...this.metadata, ...overrides },
+      metadata: {
+        ...this.metadata,
+        ...(open.length > 0 ? { truncated: true } : {}),
+        ...overrides,
+      },
       classMap: buildClassMap([...this.functions.values()]),
-      events: this.events,
+      events: assignThreads(events),
     };
   }
+}
+
+
+/**
+ * Give concurrently-running calls separate thread ids.
+ *
+ * An AppMap is read as a call stack, and a stack is strictly last-in-first-out
+ * PER THREAD. A recorder that stamps every event `thread_id: 1` is therefore
+ * making a claim it cannot keep the moment the code under test does two things
+ * at once: two awaited calls that overlap produce `call A, call B, return A,
+ * return B`, and a reader walking that in order finds `return A` when A is not
+ * on top. It gives up with "failed trying to compute event stack, call.id: N",
+ * naming the first call whose return arrived out of turn. The map is written
+ * and cannot be sanitized, so it cannot be committed. Any handler that runs
+ * several lookups alongside each other (Promise.all) hits this.
+ *
+ * Interleaving is not a defect to repair: the calls really did overlap. What
+ * is wrong is describing overlapping calls as one thread. So each call is put
+ * on a thread where it nests properly — inside whatever is already open there,
+ * or on a thread of its own. Nothing is dropped, reordered or invented; only
+ * `thread_id` changes.
+ *
+ * Deterministic: threads are handed out in event order and the lowest usable
+ * one always wins, so the same recording always yields the same ids and the
+ * digest gate keeps its meaning.
+ */
+function assignThreads(events: Event[]): Event[] {
+  // Where each call's return sits. A call with no return (a recording torn
+  // off mid-flight) is treated as open to the end.
+  const endOf = new Map<number, number>();
+  events.forEach((e, index) => {
+    if (e.event === 'return' && typeof e.parent_id === 'number') {
+      endOf.set(e.parent_id, index);
+    }
+  });
+
+  // Each thread is a stack of the end-positions of the calls open on it.
+  const stacks: number[][] = [];
+  const threadOfCall = new Map<number, number>();
+
+  events.forEach((e, index) => {
+    if (e.event === 'call') {
+      const end = endOf.get(e.id) ?? events.length;
+      // The lowest-numbered thread this call nests inside; a thread whose
+      // calls have all closed is free to take it.
+      let thread = stacks.findIndex((stack) => {
+        if (stack.length === 0) return true;
+        return end <= stack[stack.length - 1];
+      });
+      if (thread === -1) {
+        stacks.push([]);
+        thread = stacks.length - 1;
+      }
+      stacks[thread].push(end);
+      threadOfCall.set(e.id, thread);
+      return;
+    }
+    if (e.event === 'return' && typeof e.parent_id === 'number') {
+      const thread = threadOfCall.get(e.parent_id);
+      if (thread !== undefined) stacks[thread].pop();
+    }
+  });
+
+  return events.map((e) => {
+    const thread =
+      e.event === 'call'
+        ? threadOfCall.get(e.id)
+        : typeof e.parent_id === 'number'
+          ? threadOfCall.get(e.parent_id)
+          : undefined;
+    return thread === undefined ? e : { ...e, thread_id: thread + 1 };
+  });
 }
 
 function buildClassMap(functions: FunctionInfo[]): ClassMapEntry[] {
